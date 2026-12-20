@@ -1,14 +1,8 @@
 # Folia
 
-A small Windows app that turns images into A4 PDFs. It works offline and never uploads anything.
+A small desktop app for Windows and macOS that turns images into A4 PDFs. It works offline and never uploads anything.
 
 ![Folia with six images loaded: two document scans and a receipt on portrait pages, a lake photo and a whiteboard on landscape pages, and the save settings on the right](docs/screenshot.png)
-
-## Download
-
-Get the installer (`Folia_x.y.z_x64-setup.exe`) from the [latest release](https://github.com/ryanthony6/folia-image-to-pdf/releases/latest). It runs on 64-bit Windows 10 and 11.
-
-The installer isn't code-signed yet, so Windows SmartScreen may show "Windows protected your PC" the first time. Click More info, then Run anyway.
 
 Drop in JPEG, PNG, WebP, TIFF, BMP or GIF files (or pick them), drag the pages into order, and save either one PDF or a separate PDF per image. Each image becomes one A4 page, portrait or landscape, with an optional 10 or 20 mm margin.
 
@@ -23,9 +17,21 @@ There are four quality settings:
 
 A re-compressed JPEG is never allowed to end up bigger than the original; if it would, the original is used instead. Phone photos taken sideways come out the right way up, transparent PNGs keep their transparency, and CMYK JPEGs print correctly. Photos with a color profile, such as iPhone pictures in Display P3, keep it, so their colors look the same in the PDF as in the photo. HEIC and AVIF photos aren't supported yet, and the app tells you so.
 
+## Download
+
+Installers are on the [latest release](https://github.com/ryanthony6/folia-image-to-pdf/releases/latest) page.
+
+**Windows 10 and 11:** download `Folia_x.y.z_x64-setup.exe` and run it. The installer isn't code-signed yet, so SmartScreen may show "Windows protected your PC" the first time. Click More info, then Run anyway.
+
+**macOS 10.15 or later** (Apple Silicon and Intel): download `Folia_x.y.z_universal.dmg`, open it and drag Folia into Applications. The app isn't signed with an Apple Developer ID yet, so the first time you open it macOS will refuse. Close the message, go to System Settings > Privacy & Security, scroll down and click Open Anyway next to Folia. If macOS instead says the app "is damaged", run this once in Terminal:
+
+```bash
+xattr -cr /Applications/Folia.app
+```
+
 ## Building
 
-You need Rust (via rustup), the Visual Studio C++ Build Tools and Bun.
+You need Rust (via rustup) and Bun. On Windows you also need the Visual Studio C++ Build Tools; on macOS, the Xcode Command Line Tools (`xcode-select --install`).
 
 ```powershell
 bun install

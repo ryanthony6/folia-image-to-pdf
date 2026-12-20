@@ -1,9 +1,11 @@
 //! Turning a list of image files into one PDF, or one PDF per image.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,74 @@ fn parallelism() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(6)
 }
 
+/// Runs `work(i)` for every `i` in `0..n` on up to `parallelism()` threads and
+/// passes the results to `consume` in index order.
+///
+/// Workers take the next index as soon as they are free (no waiting for a whole
+/// group), but never run more than `parallelism()` ahead of `consume`, so at most
+/// that many results sit in memory. Cancel is checked before each item starts.
+/// The first error stops everything and is returned.
+fn ordered_parallel<T: Send>(
+    n: usize,
+    cancel: &AtomicBool,
+    work: impl Fn(usize) -> Result<T, String> + Sync,
+    mut consume: impl FnMut(T) -> Result<(), String>,
+) -> Result<(), String> {
+    struct State<T> {
+        next: usize,
+        consumed: usize,
+        stop: bool,
+        ready: BTreeMap<usize, Result<T, String>>,
+    }
+    let window = parallelism();
+    let state = Mutex::new(State { next: 0, consumed: 0, stop: false, ready: BTreeMap::new() });
+    let changed = Condvar::new();
+
+    std::thread::scope(|s| {
+        for _ in 0..window.min(n) {
+            s.spawn(|| loop {
+                let i = {
+                    let mut st = state.lock().unwrap();
+                    while !st.stop && st.next < n && st.next >= st.consumed + window {
+                        st = changed.wait(st).unwrap();
+                    }
+                    if st.stop || st.next >= n {
+                        return;
+                    }
+                    st.next += 1;
+                    st.next - 1
+                };
+                let result = if cancel.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { work(i) };
+                state.lock().unwrap().ready.insert(i, result);
+                changed.notify_all();
+            });
+        }
+
+        let mut outcome = Ok(());
+        for i in 0..n {
+            let result = {
+                let mut st = state.lock().unwrap();
+                loop {
+                    if let Some(r) = st.ready.remove(&i) {
+                        break r;
+                    }
+                    st = changed.wait(st).unwrap();
+                }
+            };
+            outcome = result.and_then(&mut consume);
+            let mut st = state.lock().unwrap();
+            st.consumed = i + 1;
+            st.stop = outcome.is_err();
+            drop(st);
+            changed.notify_all();
+            if outcome.is_err() {
+                break;
+            }
+        }
+        outcome
+    })
+}
+
 /// Writes `inputs` as pages of a PDF at `out`. The file only appears once it is
 /// complete; on error or cancel nothing is left behind.
 fn write_pdf(
@@ -67,30 +137,17 @@ fn write_pdf(
     let result = (|| -> Result<(), String> {
         let file = File::create(&tmp).map_err(|e| format!("Couldn't create the PDF: {e}"))?;
         let mut pdf = PdfWriter::new(BufWriter::with_capacity(1 << 20, file)).map_err(|e| e.to_string())?;
-        // Prepare a group of images in parallel, then write them in order. Only one
-        // group is in memory at a time, so long batches stay bounded.
-        for group in inputs.chunks(parallelism()) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CANCELLED.into());
-            }
-            let prepared: Vec<_> = std::thread::scope(|s| {
-                let jobs: Vec<_> = group
-                    .iter()
-                    .map(|path| {
-                        s.spawn(move || prepare(path, opts.quality).map_err(|e| format!("{}: {e}", file_name(path))))
-                    })
-                    .collect();
-                jobs.into_iter()
-                    .map(|j| j.join().unwrap_or_else(|_| Err("Unexpected error while reading an image.".into())))
-                    .collect()
-            });
-            for img in prepared {
-                let img = img?;
+        ordered_parallel(
+            inputs.len(),
+            cancel,
+            |i| prepare(&inputs[i], opts.quality).map_err(|e| format!("{}: {e}", file_name(&inputs[i]))),
+            |img| {
                 let (pw, ph, m) = layout(&img, opts.orientation, margin_pt);
                 pdf.add_image_page(&img, pw, ph, m).map_err(|e| e.to_string())?;
                 on_page();
-            }
-        }
+                Ok(())
+            },
+        )?;
         let file = pdf.finish().map_err(|e| e.to_string())?;
         file.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())
     })();
@@ -155,15 +212,26 @@ pub fn convert(
             Ok(ConvertResult { files: vec![path.clone()], bytes })
         }
         Output::PerImage { dir } => {
+            // Pick every output name first, so names don't depend on which thread
+            // finishes first.
             let dir = Path::new(dir);
-            let mut files = Vec::new();
-            let mut bytes = 0;
+            let mut files: Vec<String> = Vec::new();
             for input in &inputs {
                 let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-                let out = unique_pdf_path(dir, &stem, &files);
-                bytes += write_pdf(std::slice::from_ref(input), &out, opts, cancel, &mut step)?;
-                files.push(out.to_string_lossy().into_owned());
+                files.push(unique_pdf_path(dir, &stem, &files).to_string_lossy().into_owned());
             }
+            // Each PDF is independent, so whole files are written in parallel.
+            let mut bytes = 0;
+            ordered_parallel(
+                inputs.len(),
+                cancel,
+                |i| write_pdf(std::slice::from_ref(&inputs[i]), Path::new(&files[i]), opts, cancel, || {}),
+                |size| {
+                    bytes += size;
+                    step();
+                    Ok(())
+                },
+            )?;
             Ok(ConvertResult { files, bytes })
         }
     }

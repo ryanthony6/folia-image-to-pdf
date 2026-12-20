@@ -21,7 +21,7 @@ There are four quality settings:
 | Print | JPEG, capped at 300 dpi for an A4 page. |
 | Email | Smallest files, capped at 150 dpi. |
 
-A re-compressed JPEG is never allowed to end up bigger than the original; if it would, the original is used instead. Phone photos taken sideways come out the right way up, transparent PNGs keep their transparency, and CMYK JPEGs print correctly. HEIC and AVIF photos aren't supported yet, and the app tells you so.
+A re-compressed JPEG is never allowed to end up bigger than the original; if it would, the original is used instead. Phone photos taken sideways come out the right way up, transparent PNGs keep their transparency, and CMYK JPEGs print correctly. Photos with a color profile, such as iPhone pictures in Display P3, keep it, so their colors look the same in the PDF as in the photo. HEIC and AVIF photos aren't supported yet, and the app tells you so.
 
 ## Building
 
@@ -37,7 +37,7 @@ To work on the UI alone, run `bun run dev` and open http://localhost:1420/previe
 
 ## Testing
 
-`scripts/verify.py` converts a set of awkward test images and checks the results with tools that have nothing to do with Folia: qpdf (through pikepdf) for PDF structure, MuPDF to render each page and compare it with the source image, SHA-256 to confirm JPEGs weren't touched, and img2pdf as a size reference. It also checks that damaged files, oversized "image bombs" and bad output paths are rejected.
+`scripts/verify.py` converts a set of awkward test images and checks the results with tools that have nothing to do with Folia: qpdf (through pikepdf) for PDF structure, MuPDF to render each page and compare it with the source image, SHA-256 to confirm JPEGs weren't touched, LittleCMS (through Pillow) as the reference for color profile conversion, and img2pdf as a size reference. It also checks that damaged files, oversized "image bombs" and bad output paths are rejected.
 
 ```powershell
 pip install pillow pillow-heif numpy pikepdf pymupdf img2pdf psutil

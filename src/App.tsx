@@ -60,7 +60,7 @@ export default function App() {
     );
   }, []);
 
-  // Files dragged in from Explorer arrive as native paths via Tauri, not HTML5 drag events.
+  // Files dragged in from Explorer or Finder arrive as native paths via Tauri, not HTML5 drag events.
   useEffect(() => {
     const unlisten = getCurrentWebview().onDragDropEvent((e) => {
       const t = e.payload.type;
@@ -94,7 +94,7 @@ export default function App() {
       const suggested = paths.length === 1 ? `${stem(first)}.pdf` : "Images.pdf";
       const path = await save({
         title: "Save PDF",
-        defaultPath: dirname(first) ? `${dirname(first)}\\${suggested}` : suggested,
+        defaultPath: dirname(first) ? `${dirname(first)}${first.includes("\\") ? "\\" : "/"}${suggested}` : suggested,
         filters: [{ name: "PDF", extensions: ["pdf"] }],
       });
       if (!path) return;

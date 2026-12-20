@@ -2,6 +2,8 @@
 
 A small Windows app that turns images into A4 PDFs. It works offline and never uploads anything.
 
+![Folia with six images loaded: two document scans and a receipt on portrait pages, a lake photo and a whiteboard on landscape pages, and the save settings on the right](docs/screenshot.png)
+
 ## Download
 
 Get the installer (`Folia_x.y.z_x64-setup.exe`) from the [latest release](https://github.com/ryanthony6/folia-image-to-pdf/releases/latest). It runs on 64-bit Windows 10 and 11.

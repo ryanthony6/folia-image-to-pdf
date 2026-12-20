@@ -1,10 +1,13 @@
 name: Build
 
-# Pull requests: build the Windows and macOS installers and keep them as
-# downloadable artifacts on the run, so a change can be tried before merging.
+# Pull requests into main: build the Windows and macOS installers and keep them
+# as downloadable artifacts on the run, so a change can be tried before merging.
+# PRs that only touch docs are skipped.
 # Version tags (v0.2.0, ...): build both and attach them to a draft release.
 on:
   pull_request:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
   push:
     tags: ["v*"]
   workflow_dispatch:

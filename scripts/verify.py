@@ -9,6 +9,8 @@ Checks:
   3. Each page rendered by MuPDF matches its source image (upright, not mirrored,
      colours correct), and sits centred inside the margins.
   4. Damaged and unsupported files fail with a clear message.
+  4b. Display P3 photos keep their colour profile, stored once per PDF, and a
+     colour-managed viewer shows the converted colours. Broken profiles are ignored.
   5. File size compared with img2pdf, a well-known lossless converter.
   6. Lossy quality levels: size and fidelity.
   7. One-PDF-per-image mode names files correctly.
@@ -95,10 +97,60 @@ def psnr(a, b):
     return 99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse)
 
 
+def check_color_profiles(tmp):
+    print("\n4b. Colour profiles (Display P3 photos)")
+    from PIL import ImageCms
+
+    p3 = (FIX / "display_p3.icc").read_bytes()
+    jpg, png, bad = FIX / "19_p3_photo.jpg", FIX / "20_p3_photo.png", FIX / "21_badicc.jpg"
+    out = tmp / "p3.pdf"
+    code, res = run(["--quality", "original", "--margin", 0, "--out", out, jpg, png, jpg, bad])
+    check("P3 photos convert", code == 0, "" if code == 0 else res)
+    with pikepdf.open(out) as pdf:
+        spaces = [next(iter(pg.images.values())).ColorSpace for pg in pdf.pages]
+        tagged = [cs for cs in spaces[:3] if isinstance(cs, pikepdf.Array) and cs[0] == "/ICCBased"]
+        check("P3 JPEG and PNG pages use the embedded profile", len(tagged) == 3, str(spaces[:3])[:120])
+        if tagged:
+            check("profile in the PDF is identical to the original", tagged[0][1].read_bytes() == p3)
+            check("shared profile stored once for 3 pages", len({cs[1].objgen for cs in tagged}) == 1)
+        check("broken profile ignored (plain RGB)", spaces[3] == "/DeviceRGB", str(spaces[3]))
+        raw = next(iter(pdf.pages[0].images.values())).read_raw_bytes()
+        check("P3 JPEG still embedded byte-for-byte", raw == jpg.read_bytes())
+
+    # MuPDF with colour management on should show P3 colours converted to sRGB,
+    # i.e. closer to a proper P3 -> sRGB conversion than to the raw numbers.
+    src = Image.open(jpg).convert("RGB")
+    converted = ImageCms.profileToProfile(
+        src, ImageCms.ImageCmsProfile(io.BytesIO(p3)), ImageCms.createProfile("sRGB"), outputMode="RGB"
+    )
+    fitz.TOOLS.set_icc(True)
+    try:
+        crop, _, _ = page_crop(fitz.open(out)[0])
+    finally:
+        fitz.TOOLS.set_icc(False)
+    to_converted = diff(crop, converted.resize(crop.size, Image.BILINEAR))
+    to_raw = diff(crop, src.resize(crop.size, Image.BILINEAR))
+    check(
+        "viewer applies the profile (matches P3->sRGB, not the raw values)",
+        to_converted < 6 and to_converted < to_raw / 2,
+        f"diff vs converted {to_converted:.1f}, vs raw {to_raw:.1f}",
+    )
+
+    code, _ = run(["--quality", "medium", "--margin", 0, "--out", tmp / "p3m.pdf", jpg])
+    with pikepdf.open(tmp / "p3m.pdf") as pdf:
+        cs = next(iter(pdf.pages[0].images.values())).ColorSpace
+    check("Print quality keeps the profile", isinstance(cs, pikepdf.Array) and cs[0] == "/ICCBased", str(cs)[:60])
+
+
 def main():
     quick = "--quick" in sys.argv
     tmp = Path(tempfile.mkdtemp(prefix="folia-verify-"))
-    good = sorted(p for p in FIX.iterdir() if p.suffix != ".heic" and "corrupt" not in p.name and "bomb" not in p.name)
+    images = {".jpg", ".png", ".webp", ".bmp", ".tiff", ".gif"}  # ignores stray PDFs left in fixtures/
+    # P3 photos render differently on purpose (colour managed); they get their own checks.
+    good = sorted(
+        p for p in FIX.iterdir()
+        if p.suffix.lower() in images and not any(s in p.name for s in ("corrupt", "bomb", "_p3_"))
+    )
     margin = 10
 
     print("\n1-3. All fixtures into one PDF (original quality, 10 mm margin, auto orientation)")
@@ -141,6 +193,8 @@ def main():
     victim.write_text("keep me")
     code, err = run(["--out", victim, FIX / "01_baseline.jpg"])
     check("refuses to write a non-.pdf file", code != 0 and victim.read_text() == "keep me", err)
+
+    check_color_profiles(tmp)
 
     print("\n5. Size vs img2pdf (both lossless)")
     print(f"  {'file':26} {'Folia':>10} {'img2pdf':>10}")

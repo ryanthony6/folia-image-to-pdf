@@ -34,11 +34,16 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 # Dev builds (`bun run tauri dev`): optimise the libraries that do the heavy image
 # work (they rarely change, so they compile once), and lightly optimise Folia's
 # own code so Rust edits still rebuild in seconds.
+# Debug info: Folia's code keeps file/line numbers for panics and backtraces;
+# libraries get none, which keeps target/debug much smaller. Set the library
+# `debug` to true temporarily if you ever need to step into one.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

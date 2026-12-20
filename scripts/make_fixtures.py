@@ -43,6 +43,37 @@ def save_rotated_exif(base, name, orientation):
     stored.save(OUT / name, "JPEG", quality=92, exif=exif.tobytes())
 
 
+def display_p3_profile():
+    """A minimal ICC v2 RGB profile with Display P3 primaries (D50-adapted) and gamma 2.2."""
+    def s15(v):
+        return struct.pack(">i", round(v * 65536))
+
+    def xyz(x, y, z):
+        return b"XYZ " + b"\0" * 4 + s15(x) + s15(y) + s15(z)
+
+    desc_text = b"Display P3 (test)\0"
+    tags = [
+        (b"desc", b"desc" + b"\0" * 4 + struct.pack(">I", len(desc_text)) + desc_text + b"\0" * 12 + b"\0" * 67),
+        (b"wtpt", xyz(0.9642, 1.0, 0.8249)),
+        (b"rXYZ", xyz(0.5151, 0.2412, -0.0011)),
+        (b"gXYZ", xyz(0.2920, 0.6922, 0.0419)),
+        (b"bXYZ", xyz(0.1571, 0.0666, 0.7841)),
+        (b"rTRC", b"curv" + b"\0" * 4 + struct.pack(">IH", 1, round(2.2 * 256)) + b"\0\0"),
+        (b"cprt", b"text" + b"\0" * 4 + b"No copyright\0\0\0\0"),
+    ]
+    tags += [(b"gTRC", tags[5][1]), (b"bTRC", tags[5][1])]
+    table, data, offset = b"", b"", 128 + 4 + 12 * len(tags)
+    for sig, body in tags:
+        body += b"\0" * (-len(body) % 4)
+        table += sig + struct.pack(">II", offset + len(data), len(body))
+        data += body
+    size = offset + len(data)
+    header = struct.pack(">I", size) + b"\0" * 4 + struct.pack(">I", 0x02100000) + b"mntr" + b"RGB " + b"XYZ "
+    header += b"\0" * 12 + b"acsp" + b"\0" * 24 + s15(0.9642) + s15(1.0) + s15(0.8249)
+    header += b"\0" * (128 - len(header))
+    return header + struct.pack(">I", len(tags)) + table + data
+
+
 def main():
     base = pattern(1200, 900)
 
@@ -83,6 +114,20 @@ def main():
     noisy = Image.fromarray(noisy.astype(np.uint8), "RGB")
     noisy.save(OUT / "16_photo_like.jpg", "JPEG", quality=90)
     noisy.save(OUT / "17_photo_like.png")
+
+    # Wide-gamut photo tagged Display P3 (like iPhone photos), with saturated
+    # colours where P3 and sRGB differ most. Also one with a broken profile.
+    p3 = display_p3_profile()
+    (OUT / "display_p3.icc").write_bytes(p3)  # used by verify.py as the reference
+    vivid = np.zeros((900, 1200, 3), np.uint8)
+    vivid[:, :400] = (235, 20, 30)
+    vivid[:, 400:800] = (20, 215, 40)
+    vivid[:, 800:] = (25, 60, 230)
+    vivid[: 900 // 4, : 1200 // 4] = (250, 140, 0)  # orange top-left marker
+    vivid = Image.fromarray(vivid, "RGB")
+    vivid.save(OUT / "19_p3_photo.jpg", "JPEG", quality=92, icc_profile=p3)
+    vivid.save(OUT / "20_p3_photo.png", icc_profile=p3)
+    vivid.save(OUT / "21_badicc.jpg", "JPEG", quality=92, icc_profile=b"definitely not an ICC profile" * 8)
 
     # "Image bomb": a 100-byte PNG whose header claims 50000 x 50000 pixels.
     def chunk(kind, data):

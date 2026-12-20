@@ -42,6 +42,8 @@ pub struct PreparedImage {
     pub smask: Option<Vec<u8>>,
     /// EXIF orientation (1-8) still to be applied when placing on the page.
     pub orientation: u8,
+    /// Embedded ICC colour profile (e.g. Display P3), already checked to match `color`.
+    pub icc: Option<Vec<u8>>,
 }
 
 impl PreparedImage {
@@ -95,6 +97,17 @@ struct JpegInfo {
     precision: u8,
     huffman: bool,
     adobe: bool,
+    icc: Option<Vec<u8>>,
+}
+
+/// Joins the ICC profile chunks stored in APP2 "ICC_PROFILE" segments
+/// (sequence number, total count, data). Missing or duplicate chunks: no profile.
+fn join_icc_chunks(mut chunks: Vec<(u8, u8, &[u8])>) -> Option<Vec<u8>> {
+    let count = chunks.first()?.1 as usize;
+    chunks.sort_by_key(|c| c.0);
+    let complete = chunks.len() == count
+        && chunks.iter().enumerate().all(|(k, c)| c.0 as usize == k + 1 && c.1 as usize == count);
+    complete.then(|| chunks.iter().flat_map(|c| c.2.iter().copied()).collect())
 }
 
 fn parse_jpeg(data: &[u8]) -> Option<JpegInfo> {
@@ -103,6 +116,7 @@ fn parse_jpeg(data: &[u8]) -> Option<JpegInfo> {
     }
     let mut i = 2;
     let mut adobe = false;
+    let mut icc_chunks = Vec::new();
     while i + 4 <= data.len() {
         if data[i] != 0xFF {
             return None;
@@ -123,6 +137,9 @@ fn parse_jpeg(data: &[u8]) -> Option<JpegInfo> {
         let seg = &data[i + 4..i + 2 + len];
         match m {
             0xEE if seg.starts_with(b"Adobe") => adobe = true,
+            0xE2 if seg.len() > 14 && seg.starts_with(b"ICC_PROFILE\0") => {
+                icc_chunks.push((seg[12], seg[13], &seg[14..]));
+            }
             0xC0..=0xCF if !matches!(m, 0xC4 | 0xC8 | 0xCC) => {
                 if seg.len() < 6 {
                     return None;
@@ -134,6 +151,7 @@ fn parse_jpeg(data: &[u8]) -> Option<JpegInfo> {
                     components: seg[5],
                     huffman: matches!(m, 0xC0 | 0xC1 | 0xC2),
                     adobe,
+                    icc: join_icc_chunks(icc_chunks),
                 });
             }
             0xDA => return None, // scan data before any frame header
@@ -167,6 +185,28 @@ fn exif_orientation(data: &[u8]) -> u8 {
         .unwrap_or(1) as u8
 }
 
+/// Returns `icc` only if it looks like a usable ICC profile for images in
+/// `color`. A bad profile is dropped (the image then behaves as untagged sRGB)
+/// rather than risk a PDF that some readers refuse to open.
+fn checked_icc(icc: Option<&[u8]>, color: ColorSpace) -> Option<Vec<u8>> {
+    let p = icc?;
+    let be32 = |at: usize| u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]) as usize;
+    if p.len() < 132 || p.len() > 4 << 20 || be32(0) > p.len() || &p[36..40] != b"acsp" {
+        return None;
+    }
+    let tags = be32(128);
+    let expected = match color {
+        ColorSpace::Gray => b"GRAY",
+        ColorSpace::Rgb => b"RGB ",
+        ColorSpace::Cmyk => b"CMYK",
+    };
+    let ok = &p[16..20] == expected
+        && matches!(&p[12..16], b"mntr" | b"scnr" | b"prtr" | b"spac")
+        && tags > 0
+        && 132 + tags * 12 <= p.len();
+    ok.then(|| p[..be32(0)].to_vec())
+}
+
 fn is_heif(data: &[u8]) -> bool {
     data.len() >= 12
         && &data[4..8] == b"ftyp"
@@ -175,7 +215,9 @@ fn is_heif(data: &[u8]) -> bool {
 
 // ---------- decoding ----------
 
-fn decode(data: &[u8]) -> Result<(DynamicImage, &'static str), String> {
+/// Decodes an image (EXIF rotation applied). Also returns the format name and
+/// the embedded ICC profile, if any (not yet checked).
+fn decode(data: &[u8]) -> Result<(DynamicImage, &'static str, Option<Vec<u8>>), String> {
     if is_heif(data) {
         return Err("HEIC/AVIF photos aren't supported yet. Export them as JPEG first.".into());
     }
@@ -194,9 +236,10 @@ fn decode(data: &[u8]) -> Result<(DynamicImage, &'static str), String> {
         .ok_or_else(|| "Not a supported image format.".to_string())?;
     let mut decoder = reader.into_decoder().map_err(friendly)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
     let mut img = DynamicImage::from_decoder(decoder).map_err(friendly)?;
     img.apply_orientation(orientation);
-    Ok((img, format_name(format)))
+    Ok((img, format_name(format), icc))
 }
 
 fn friendly(e: image::ImageError) -> String {
@@ -274,7 +317,7 @@ fn alpha_mask(img: &DynamicImage) -> Option<Vec<u8>> {
     Some(flate_predicted(&alpha, img.width(), 1))
 }
 
-fn encode_lossless(img: &DynamicImage) -> PreparedImage {
+fn encode_lossless(img: &DynamicImage, icc: Option<&[u8]>) -> PreparedImage {
     let (w, h) = img.dimensions();
     let smask = alpha_mask(img);
     let (color, raw, bpp) = if img.color().has_color() {
@@ -291,10 +334,11 @@ fn encode_lossless(img: &DynamicImage) -> PreparedImage {
         invert_cmyk: false,
         smask,
         orientation: 1,
+        icc: checked_icc(icc, color),
     }
 }
 
-fn encode_lossy(img: DynamicImage, q: Quality) -> Result<PreparedImage, String> {
+fn encode_lossy(img: DynamicImage, q: Quality, icc: Option<&[u8]>) -> Result<PreparedImage, String> {
     // Triangle is an antialiased (area-weighted) downscale: ~25% faster than CatmullRom.
     let img = match q.max_edge() {
         Some(max) if img.width().max(img.height()) > max => img.resize(max, max, FilterType::Triangle),
@@ -332,6 +376,7 @@ fn encode_lossy(img: DynamicImage, q: Quality) -> Result<PreparedImage, String> 
         invert_cmyk: false,
         smask,
         orientation: 1,
+        icc: checked_icc(icc, color),
     })
 }
 
@@ -340,34 +385,37 @@ pub fn prepare(path: &Path, quality: Quality) -> Result<PreparedImage, String> {
     let data = std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
 
     if let Some(info) = parse_jpeg(&data).filter(JpegInfo::embeddable) {
+        let color = match info.components {
+            1 => ColorSpace::Gray,
+            4 => ColorSpace::Cmyk,
+            _ => ColorSpace::Rgb,
+        };
         let passthrough = PreparedImage {
             width: info.width,
             height: info.height,
-            color: match info.components {
-                1 => ColorSpace::Gray,
-                4 => ColorSpace::Cmyk,
-                _ => ColorSpace::Rgb,
-            },
+            color,
             filter: Filter::Dct,
             invert_cmyk: info.components == 4 && info.adobe,
             smask: None,
             orientation: exif_orientation(&data),
+            icc: checked_icc(info.icc.as_deref(), color),
             data,
         };
         if quality == Quality::Original {
             return Ok(passthrough);
         }
         // Re-encode, but never make the file bigger than the original JPEG.
-        let (img, _) = decode(&passthrough.data)?;
-        let smaller = encode_lossy(img, quality)?;
+        // A CMYK profile is dropped here, since the re-encoded image is RGB.
+        let (img, _, _) = decode(&passthrough.data)?;
+        let smaller = encode_lossy(img, quality, info.icc.as_deref())?;
         return Ok(if smaller.data.len() < passthrough.data.len() { smaller } else { passthrough });
     }
 
-    let (img, _) = decode(&data)?;
+    let (img, _, icc) = decode(&data)?;
     if quality == Quality::Original {
-        Ok(encode_lossless(&img))
+        Ok(encode_lossless(&img, icc.as_deref()))
     } else {
-        encode_lossy(img, quality)
+        encode_lossy(img, quality, icc.as_deref())
     }
 }
 
@@ -464,7 +512,7 @@ pub fn inspect(path: &Path) -> ImageMeta {
             img
         })
     } else {
-        decode(&data).map(|(img, fmt)| {
+        decode(&data).map(|(img, fmt, _)| {
             meta.format = fmt.into();
             (meta.width, meta.height) = img.dimensions();
             img
@@ -480,6 +528,41 @@ pub fn inspect(path: &Path) -> ImageMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Smallest header `checked_icc` accepts: 132 bytes, one tag.
+    fn fake_profile(class: &[u8; 4], space: &[u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 144];
+        p[0..4].copy_from_slice(&144u32.to_be_bytes());
+        p[12..16].copy_from_slice(class);
+        p[16..20].copy_from_slice(space);
+        p[36..40].copy_from_slice(b"acsp");
+        p[128..132].copy_from_slice(&1u32.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn icc_profiles_are_checked_against_the_image() {
+        let rgb = fake_profile(b"mntr", b"RGB ");
+        assert!(checked_icc(Some(&rgb), ColorSpace::Rgb).is_some());
+        assert!(checked_icc(Some(&rgb), ColorSpace::Gray).is_none(), "wrong channel count");
+        assert!(checked_icc(Some(&rgb[..100]), ColorSpace::Rgb).is_none(), "truncated");
+        assert!(checked_icc(Some(b"not a profile at all"), ColorSpace::Rgb).is_none());
+        let mut no_sig = rgb.clone();
+        no_sig[36..40].copy_from_slice(b"xxxx");
+        assert!(checked_icc(Some(&no_sig), ColorSpace::Rgb).is_none(), "missing acsp signature");
+        let mut too_many_tags = rgb.clone();
+        too_many_tags[128..132].copy_from_slice(&1000u32.to_be_bytes());
+        assert!(checked_icc(Some(&too_many_tags), ColorSpace::Rgb).is_none());
+        assert!(checked_icc(Some(&fake_profile(b"link", b"RGB ")), ColorSpace::Rgb).is_none(), "device link");
+    }
+
+    #[test]
+    fn jpeg_icc_chunks_are_joined_in_order() {
+        assert_eq!(join_icc_chunks(vec![(2, 2, b"cd"), (1, 2, b"ab")]), Some(b"abcd".to_vec()));
+        assert_eq!(join_icc_chunks(vec![(1, 2, b"ab")]), None, "missing chunk");
+        assert_eq!(join_icc_chunks(vec![(1, 2, b"ab"), (1, 2, b"ab")]), None, "duplicate chunk");
+        assert_eq!(join_icc_chunks(vec![]), None);
+    }
 
     #[test]
     fn predictor_roundtrip_matches_png_semantics() {

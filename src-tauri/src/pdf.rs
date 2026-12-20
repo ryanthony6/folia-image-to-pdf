@@ -3,7 +3,10 @@
 //! Each object is written straight to disk as soon as it is ready, so memory use
 //! stays at roughly one image at a time no matter how many pages there are.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
+
+use flate2::{write::ZlibEncoder, Compression};
 
 use crate::images::{ColorSpace, Filter, PreparedImage};
 
@@ -31,6 +34,8 @@ pub struct PdfWriter<W: Write> {
     w: Counting<W>,
     offsets: Vec<u64>, // index = object id - 1; 0 = not yet written
     pages: Vec<u32>,
+    /// ICC profiles already written, so pages that share one reuse it.
+    icc_ids: HashMap<Vec<u8>, u32>,
 }
 
 const CATALOG: u32 = 1;
@@ -41,7 +46,7 @@ impl<W: Write> PdfWriter<W> {
         let mut w = Counting { inner, pos: 0 };
         // Binary comment marks the file as binary for transfer tools.
         w.write_all(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")?;
-        Ok(Self { w, offsets: vec![0, 0], pages: Vec::new() })
+        Ok(Self { w, offsets: vec![0, 0], pages: Vec::new(), icc_ids: HashMap::new() })
     }
 
     fn alloc(&mut self) -> u32 {
@@ -85,12 +90,17 @@ impl<W: Write> PdfWriter<W> {
             None => None,
         };
 
-        let image_id = self.alloc();
-        let (cs, colors) = match img.color {
+        let (device, colors) = match img.color {
             ColorSpace::Gray => ("/DeviceGray", 1),
             ColorSpace::Rgb => ("/DeviceRGB", 3),
             ColorSpace::Cmyk => ("/DeviceCMYK", 4),
         };
+        let cs = match &img.icc {
+            Some(profile) => format!("[/ICCBased {} 0 R]", self.icc_profile(profile, colors, device)?),
+            None => device.to_string(),
+        };
+
+        let image_id = self.alloc();
         let mut dict = format!(
             "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8",
             img.width, img.height
@@ -126,6 +136,20 @@ impl<W: Write> PdfWriter<W> {
         )?;
         self.pages.push(page_id);
         Ok(())
+    }
+
+    /// Writes an ICC profile stream the first time it is seen; returns its object id.
+    fn icc_profile(&mut self, profile: &[u8], components: u32, alternate: &str) -> io::Result<u32> {
+        if let Some(&id) = self.icc_ids.get(profile) {
+            return Ok(id);
+        }
+        let id = self.alloc();
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(profile)?;
+        let data = z.finish()?;
+        self.stream(id, &format!("/N {components} /Alternate {alternate} /Filter /FlateDecode"), &data)?;
+        self.icc_ids.insert(profile.to_vec(), id);
+        Ok(id)
     }
 
     pub fn finish(mut self) -> io::Result<W> {
